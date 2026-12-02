@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Download GSI map PNG + PGW pairs via Playwright for rows in values.csv."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import shutil
+import sys
+import time
+from pathlib import Path
+
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent
+CSV_PATH = ROOT / "values.csv"
+CSV_ENCODING = "cp932"
+GSI_URL = (
+    "https://maps.gsi.go.jp/#18/32.496529/130.631894/"
+    "&base=ort&ls=ort&disp=1&vs=c1g1j0h0k0l0u0t0z0r0s0m0f1&d=m"
+)
+DEFAULT_OUT = ROOT / "00031_00040"
+PAGE_LOAD_WAIT_MS = 6000
+IMAGE_READY_TIMEOUT_MS = 20 * 60 * 1000
+DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000
+
+
+def read_rows(path: Path) -> list[list[str]]:
+    with path.open(newline="", encoding=CSV_ENCODING) as f:
+        return list(csv.reader(f))
+
+
+def write_rows(path: Path, rows: list[list[str]]) -> None:
+    with path.open("w", newline="", encoding=CSV_ENCODING) as f:
+        csv.writer(f, lineterminator="\r\n").writerows(rows)
+
+
+def is_done(row: list[str]) -> bool:
+    return len(row) > 7 and row[7].strip() == "done"
+
+
+def mark_done(rows: list[list[str]], row_id: str) -> None:
+    for row in rows[1:]:
+        if row and row[0] == row_id:
+            while len(row) < 8:
+                row.append("")
+            row[7] = "done"
+            return
+    raise KeyError(f"ID {row_id} not found in CSV")
+
+
+def fill_input(page, locator, value: str) -> None:
+    """Focus/type/blur so GSI's _startCheck/_stopCheck updates the area layer."""
+    locator.click()
+    page.wait_for_timeout(100)
+    locator.fill("")
+    locator.type(str(value), delay=35)
+    page.wait_for_timeout(250)
+    locator.evaluate("el => el.blur()")
+    page.wait_for_timeout(200)
+
+
+def wait_for_ok_size(dlg, min_side: int = 256, timeout_s: float = 30) -> tuple[int, int]:
+    area_frame = dlg.locator(".gsi_threeddialog_content > div").nth(2)
+    deadline = time.time() + timeout_s
+    last = ("0", "0")
+    while time.time() < deadline:
+        spans = area_frame.locator("span")
+        texts = spans.all_inner_texts()
+        if len(texts) >= 2:
+            last = (texts[0], texts[1])
+            try:
+                w, h = int(texts[0]), int(texts[1])
+            except ValueError:
+                w = h = 0
+            ok = dlg.locator("a.threedareadialog_button")
+            if w >= min_side and h >= min_side and ok.is_visible():
+                return w, h
+        time.sleep(0.3)
+    raise RuntimeError(f"size not ready (last={last})")
+
+
+def save_named_download(page, trigger_locator, filename: str, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with page.expect_download(timeout=DOWNLOAD_TIMEOUT_MS) as download_info:
+        trigger_locator.click()
+        page.wait_for_selector(".gsi-topmostwindow-container input.filename", timeout=60000)
+        name_input = page.locator(".gsi-topmostwindow-container input.filename")
+        name_input.fill(filename)
+        name_input.evaluate(
+            "el => { el.dispatchEvent(new Event('input', {bubbles:true}));"
+            " el.dispatchEvent(new Event('change', {bubbles:true}));"
+            " el.dispatchEvent(new Event('blur', {bubbles:true})); }"
+        )
+        page.wait_for_timeout(300)
+        page.locator(".gsi-topmostwindow-container a.normalbutton", has_text="保存").click()
+    download = download_info.value
+    download.save_as(dest)
+    return dest
+
+
+def process_row(page, row: list[str], out_dir: Path) -> tuple[Path, Path]:
+    row_id, png_name, pgw_name, lat_s, lat_n, lon_w, lon_e = row[:7]
+    print(f"[ID {row_id}] open map", flush=True)
+    page.goto(GSI_URL, wait_until="domcontentloaded", timeout=120000)
+    page.wait_for_timeout(PAGE_LOAD_WAIT_MS)
+
+    page.locator('a.gsi-header-tool-icon.withtitle[title="共有・保存"]').click()
+    page.wait_for_timeout(500)
+    page.locator("a.save-image").click()
+    page.wait_for_timeout(1000)
+
+    page.locator('label[for="gsi_maptoimagedialog_modeselect_area"]').click()
+    page.wait_for_timeout(600)
+
+    dlg = page.locator(".gsi_dialog").filter(has_text="画像にする範囲を選択")
+    area_frame = dlg.locator(".gsi_threeddialog_content > div").nth(2)
+    inputs = area_frame.locator("input[type=text]")
+    if inputs.count() < 4:
+        raise RuntimeError("expected 4 coordinate inputs")
+
+    # Order: south, north, west, east (matches CSV / GSI _latRb,_latLt,_lngLt,_lngRb)
+    for i, value in enumerate([lat_s, lat_n, lon_w, lon_e]):
+        fill_input(page, inputs.nth(i), value)
+        print(f"[ID {row_id}] input[{i}]={inputs.nth(i).input_value()}", flush=True)
+
+    width, height = wait_for_ok_size(dlg)
+    print(f"[ID {row_id}] size={width}x{height}", flush=True)
+
+    dlg.locator("a.threedareadialog_button").click()
+    print(f"[ID {row_id}] waiting for image generation...", flush=True)
+    page.wait_for_selector(".gsi_maptoimage_window", timeout=IMAGE_READY_TIMEOUT_MS)
+    page.wait_for_timeout(800)
+
+    # Uncheck overlays via labels (inputs are custom-styled / often "not visible").
+    for checkbox_id in ("gsi_maptoimage_credit_check", "gsi_maptoimage_scaleline_check"):
+        box = page.locator(f"#{checkbox_id}")
+        if box.count() == 0:
+            continue
+        # Force-uncheck even when Playwright considers the input hidden.
+        checked = box.evaluate("el => !!el.checked")
+        if checked:
+            page.locator(f'label[for="{checkbox_id}"]').click(force=True)
+            page.wait_for_timeout(200)
+            # Fallback: set checked=false directly if label click did not stick.
+            if box.evaluate("el => !!el.checked"):
+                box.evaluate("el => { el.checked = false; el.dispatchEvent(new Event('change', {bubbles:true})); }")
+    credit_on = page.locator("#gsi_maptoimage_credit_check").evaluate("el => !!el.checked")
+    scale_on = page.locator("#gsi_maptoimage_scaleline_check").evaluate("el => !!el.checked")
+    print(f"[ID {row_id}] credit={credit_on} scale={scale_on}", flush=True)
+    if credit_on or scale_on:
+        raise RuntimeError("failed to uncheck credit/scale options")
+
+    png_path = out_dir / png_name
+    pgw_path = out_dir / pgw_name
+    save_named_download(
+        page,
+        page.locator(".gsi_maptoimage_window a", has_text="画像を保存"),
+        png_name,
+        png_path,
+    )
+    print(f"[ID {row_id}] saved PNG {png_path} ({png_path.stat().st_size} bytes)", flush=True)
+
+    save_named_download(
+        page,
+        page.locator(".gsi_maptoimage_window a", has_text="ワールドファイルを保存"),
+        pgw_name,
+        pgw_path,
+    )
+    print(f"[ID {row_id}] saved PGW {pgw_path} ({pgw_path.stat().st_size} bytes)", flush=True)
+
+    # Reload before next row (per original procedure).
+    page.reload(wait_until="domcontentloaded", timeout=120000)
+    page.wait_for_timeout(2000)
+    return png_path, pgw_path
+
+
+def select_targets(
+    rows: list[list[str]], id_from: int, id_to: int
+) -> list[list[str]]:
+    targets = []
+    for row in rows[1:]:
+        if not row or not row[0].isdigit():
+            continue
+        rid = int(row[0])
+        if id_from <= rid <= id_to:
+            targets.append(row)
+    return targets
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--from-id", type=int, default=31)
+    parser.add_argument("--to-id", type=int, default=40)
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUT,
+        help="Directory to store PNG/PGW files",
+    )
+    parser.add_argument("--headed", action="store_true", help="Run non-headless Chromium")
+    parser.add_argument(
+        "--skip-done",
+        action="store_true",
+        default=True,
+        help="Skip CSV rows already marked done (default: true)",
+    )
+    parser.add_argument("--no-skip-done", action="store_false", dest="skip_done")
+    args = parser.parse_args()
+
+    rows = read_rows(CSV_PATH)
+    targets = select_targets(rows, args.from_id, args.to_id)
+    if not targets:
+        print(f"No rows in ID range {args.from_id}-{args.to_id}", file=sys.stderr)
+        return 1
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Output dir: {args.out_dir}", flush=True)
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=not args.headed,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
+        )
+        context = browser.new_context(
+            accept_downloads=True,
+            locale="ja-JP",
+            viewport={"width": 1400, "height": 900},
+        )
+        page = context.new_page()
+
+        for row in targets:
+            row_id = row[0]
+            if args.skip_done and is_done(row):
+                print(f"[ID {row_id}] already done, skip", flush=True)
+                continue
+            try:
+                png_path, pgw_path = process_row(page, row, args.out_dir)
+            except PlaywrightTimeoutError as exc:
+                print(f"[ID {row_id}] TIMEOUT: {exc}", file=sys.stderr, flush=True)
+                return 2
+            except Exception as exc:
+                print(f"[ID {row_id}] ERROR: {exc}", file=sys.stderr, flush=True)
+                return 3
+
+            if not png_path.is_file() or png_path.stat().st_size < 100:
+                print(f"[ID {row_id}] PNG missing/too small", file=sys.stderr)
+                return 4
+            if not pgw_path.is_file() or pgw_path.stat().st_size < 10:
+                print(f"[ID {row_id}] PGW missing/too small", file=sys.stderr)
+                return 5
+
+            mark_done(rows, row_id)
+            write_rows(CSV_PATH, rows)
+            print(f"[ID {row_id}] marked done in values.csv", flush=True)
+
+        context.close()
+        browser.close()
+
+    print("All requested rows finished.", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
