@@ -21,9 +21,15 @@ GSI_URL = (
     "&base=ort&ls=ort&disp=1&vs=c1g1j0h0k0l0u0t0z0r0s0m0f1&d=m"
 )
 DEFAULT_OUT = ROOT / "00031_00040"
-PAGE_LOAD_WAIT_MS = 6000
-IMAGE_READY_TIMEOUT_MS = 20 * 60 * 1000
-DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000
+# Deliberate pacing waits are ~5x the original values to reduce GSI access rate.
+PAGE_LOAD_WAIT_MS = 30000
+IMAGE_READY_TIMEOUT_MS = 100 * 60 * 1000
+DOWNLOAD_TIMEOUT_MS = 50 * 60 * 1000
+GOTO_TIMEOUT_MS = 600000
+FILENAME_DIALOG_TIMEOUT_MS = 300000
+TYPE_DELAY_MS = 175
+SIZE_POLL_SLEEP_S = 1.5
+SIZE_READY_TIMEOUT_S = 150.0
 
 
 def read_rows(path: Path) -> list[list[str]]:
@@ -53,15 +59,17 @@ def mark_done(rows: list[list[str]], row_id: str) -> None:
 def fill_input(page, locator, value: str) -> None:
     """Focus/type/blur so GSI's _startCheck/_stopCheck updates the area layer."""
     locator.click()
-    page.wait_for_timeout(100)
+    page.wait_for_timeout(500)
     locator.fill("")
-    locator.type(str(value), delay=35)
-    page.wait_for_timeout(250)
+    locator.type(str(value), delay=TYPE_DELAY_MS)
+    page.wait_for_timeout(1250)
     locator.evaluate("el => el.blur()")
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(1000)
 
 
-def wait_for_ok_size(dlg, min_side: int = 256, timeout_s: float = 30) -> tuple[int, int]:
+def wait_for_ok_size(
+    dlg, min_side: int = 256, timeout_s: float = SIZE_READY_TIMEOUT_S
+) -> tuple[int, int]:
     area_frame = dlg.locator(".gsi_threeddialog_content > div").nth(2)
     deadline = time.time() + timeout_s
     last = ("0", "0")
@@ -77,7 +85,7 @@ def wait_for_ok_size(dlg, min_side: int = 256, timeout_s: float = 30) -> tuple[i
             ok = dlg.locator("a.threedareadialog_button")
             if w >= min_side and h >= min_side and ok.is_visible():
                 return w, h
-        time.sleep(0.3)
+        time.sleep(SIZE_POLL_SLEEP_S)
     raise RuntimeError(f"size not ready (last={last})")
 
 
@@ -85,7 +93,10 @@ def save_named_download(page, trigger_locator, filename: str, dest: Path) -> Pat
     dest.parent.mkdir(parents=True, exist_ok=True)
     with page.expect_download(timeout=DOWNLOAD_TIMEOUT_MS) as download_info:
         trigger_locator.click()
-        page.wait_for_selector(".gsi-topmostwindow-container input.filename", timeout=60000)
+        page.wait_for_selector(
+            ".gsi-topmostwindow-container input.filename",
+            timeout=FILENAME_DIALOG_TIMEOUT_MS,
+        )
         name_input = page.locator(".gsi-topmostwindow-container input.filename")
         name_input.fill(filename)
         name_input.evaluate(
@@ -93,7 +104,7 @@ def save_named_download(page, trigger_locator, filename: str, dest: Path) -> Pat
             " el.dispatchEvent(new Event('change', {bubbles:true}));"
             " el.dispatchEvent(new Event('blur', {bubbles:true})); }"
         )
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(1500)
         page.locator(".gsi-topmostwindow-container a.normalbutton", has_text="保存").click()
     download = download_info.value
     download.save_as(dest)
@@ -103,16 +114,16 @@ def save_named_download(page, trigger_locator, filename: str, dest: Path) -> Pat
 def process_row(page, row: list[str], out_dir: Path) -> tuple[Path, Path]:
     row_id, png_name, pgw_name, lat_s, lat_n, lon_w, lon_e = row[:7]
     print(f"[ID {row_id}] open map", flush=True)
-    page.goto(GSI_URL, wait_until="domcontentloaded", timeout=120000)
+    page.goto(GSI_URL, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
     page.wait_for_timeout(PAGE_LOAD_WAIT_MS)
 
     page.locator('a.gsi-header-tool-icon.withtitle[title="共有・保存"]').click()
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(2500)
     page.locator("a.save-image").click()
-    page.wait_for_timeout(1000)
+    page.wait_for_timeout(5000)
 
     page.locator('label[for="gsi_maptoimagedialog_modeselect_area"]').click()
-    page.wait_for_timeout(600)
+    page.wait_for_timeout(3000)
 
     dlg = page.locator(".gsi_dialog").filter(has_text="画像にする範囲を選択")
     area_frame = dlg.locator(".gsi_threeddialog_content > div").nth(2)
@@ -131,7 +142,7 @@ def process_row(page, row: list[str], out_dir: Path) -> tuple[Path, Path]:
     dlg.locator("a.threedareadialog_button").click()
     print(f"[ID {row_id}] waiting for image generation...", flush=True)
     page.wait_for_selector(".gsi_maptoimage_window", timeout=IMAGE_READY_TIMEOUT_MS)
-    page.wait_for_timeout(800)
+    page.wait_for_timeout(4000)
 
     # Uncheck overlays via labels (inputs are custom-styled / often "not visible").
     for checkbox_id in ("gsi_maptoimage_credit_check", "gsi_maptoimage_scaleline_check"):
@@ -142,10 +153,12 @@ def process_row(page, row: list[str], out_dir: Path) -> tuple[Path, Path]:
         checked = box.evaluate("el => !!el.checked")
         if checked:
             page.locator(f'label[for="{checkbox_id}"]').click(force=True)
-            page.wait_for_timeout(200)
+            page.wait_for_timeout(1000)
             # Fallback: set checked=false directly if label click did not stick.
             if box.evaluate("el => !!el.checked"):
-                box.evaluate("el => { el.checked = false; el.dispatchEvent(new Event('change', {bubbles:true})); }")
+                box.evaluate(
+                    "el => { el.checked = false; el.dispatchEvent(new Event('change', {bubbles:true})); }"
+                )
     credit_on = page.locator("#gsi_maptoimage_credit_check").evaluate("el => !!el.checked")
     scale_on = page.locator("#gsi_maptoimage_scaleline_check").evaluate("el => !!el.checked")
     print(f"[ID {row_id}] credit={credit_on} scale={scale_on}", flush=True)
@@ -171,8 +184,8 @@ def process_row(page, row: list[str], out_dir: Path) -> tuple[Path, Path]:
     print(f"[ID {row_id}] saved PGW {pgw_path} ({pgw_path.stat().st_size} bytes)", flush=True)
 
     # Reload before next row (per original procedure).
-    page.reload(wait_until="domcontentloaded", timeout=120000)
-    page.wait_for_timeout(2000)
+    page.reload(wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
+    page.wait_for_timeout(10000)
     return png_path, pgw_path
 
 
