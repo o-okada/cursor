@@ -2,3 +2,8 @@ output/*.png filter=lfs diff=lfs merge=lfs -text
 00021_00030/*.png filter=lfs diff=lfs merge=lfs -text
 00031_00040/*.png filter=lfs diff=lfs merge=lfs -text
 00041_00050/*.png filter=lfs diff=lfs merge=lfs -text
+00051_00060/*.png filter=lfs diff=lfs merge=lfs -text
+00061_00070/*.png filter=lfs diff=lfs merge=lfs -text
+00071_00080/*.png filter=lfs diff=lfs merge=lfs -text
+00081_00090/*.png filter=lfs diff=lfs merge=lfs -text
+00091_00100/*.png filter=lfs diff=lfs merge=lfs -text
