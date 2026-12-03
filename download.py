@@ -26,11 +26,13 @@ PAGE_LOAD_WAIT_MS = 30000
 IMAGE_READY_TIMEOUT_MS = 100 * 60 * 1000
 DOWNLOAD_TIMEOUT_MS = 50 * 60 * 1000
 GOTO_TIMEOUT_MS = 600000
-FILENAME_DIALOG_TIMEOUT_MS = 600000
+# Fail fast on save dialog (no retries); large image gen still has a long timeout.
+FILENAME_DIALOG_TIMEOUT_MS = 120000
 TYPE_DELAY_MS = 175
 SIZE_POLL_SLEEP_S = 1.5
 SIZE_READY_TIMEOUT_S = 150.0
 PRE_SAVE_CLICK_WAIT_MS = 5000
+DEFAULT_ROW_SLEEP_S = 60.0
 
 
 def read_rows(path: Path) -> list[list[str]]:
@@ -91,45 +93,29 @@ def wait_for_ok_size(
 
 
 def save_named_download(page, trigger_locator, filename: str, dest: Path) -> Path:
+    """Trigger one save once (no retries) and write the download to dest."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    last_exc: Exception | None = None
-    for attempt in range(1, 4):
-        try:
-            page.wait_for_timeout(PRE_SAVE_CLICK_WAIT_MS)
-            with page.expect_download(timeout=DOWNLOAD_TIMEOUT_MS) as download_info:
-                trigger_locator.click()
-                page.wait_for_selector(
-                    ".gsi-topmostwindow-container input.filename",
-                    timeout=FILENAME_DIALOG_TIMEOUT_MS,
-                )
-                name_input = page.locator(".gsi-topmostwindow-container input.filename")
-                name_input.fill(filename)
-                name_input.evaluate(
-                    "el => { el.dispatchEvent(new Event('input', {bubbles:true}));"
-                    " el.dispatchEvent(new Event('change', {bubbles:true}));"
-                    " el.dispatchEvent(new Event('blur', {bubbles:true})); }"
-                )
-                page.wait_for_timeout(1500)
-                page.locator(
-                    ".gsi-topmostwindow-container a.normalbutton", has_text="保存"
-                ).click()
-            download = download_info.value
-            download.save_as(dest)
-            return dest
-        except Exception as exc:
-            last_exc = exc
-            print(
-                f"save_named_download attempt {attempt} failed for {filename}: {exc}",
-                flush=True,
-            )
-            # Dismiss leftover dialogs if any, then retry.
-            try:
-                page.keyboard.press("Escape")
-            except Exception:
-                pass
-            page.wait_for_timeout(3000)
-    assert last_exc is not None
-    raise last_exc
+    page.wait_for_timeout(PRE_SAVE_CLICK_WAIT_MS)
+    with page.expect_download(timeout=DOWNLOAD_TIMEOUT_MS) as download_info:
+        trigger_locator.click()
+        page.wait_for_selector(
+            ".gsi-topmostwindow-container input.filename",
+            timeout=FILENAME_DIALOG_TIMEOUT_MS,
+        )
+        name_input = page.locator(".gsi-topmostwindow-container input.filename")
+        name_input.fill(filename)
+        name_input.evaluate(
+            "el => { el.dispatchEvent(new Event('input', {bubbles:true}));"
+            " el.dispatchEvent(new Event('change', {bubbles:true}));"
+            " el.dispatchEvent(new Event('blur', {bubbles:true})); }"
+        )
+        page.wait_for_timeout(1500)
+        page.locator(
+            ".gsi-topmostwindow-container a.normalbutton", has_text="保存"
+        ).click()
+    download = download_info.value
+    download.save_as(dest)
+    return dest
 
 
 def process_row(page, row: list[str], out_dir: Path) -> tuple[Path, Path]:
@@ -241,6 +227,23 @@ def main() -> int:
         help="Skip CSV rows already marked done (default: true)",
     )
     parser.add_argument("--no-skip-done", action="store_false", dest="skip_done")
+    parser.add_argument(
+        "--row-sleep-seconds",
+        type=float,
+        default=DEFAULT_ROW_SLEEP_S,
+        help="Sleep this many seconds after each processed row (default: 60)",
+    )
+    parser.add_argument(
+        "--continue-on-error",
+        action="store_true",
+        default=True,
+        help="On failure, log and continue to the next row (default: true, no retries)",
+    )
+    parser.add_argument(
+        "--no-continue-on-error",
+        action="store_false",
+        dest="continue_on_error",
+    )
     args = parser.parse_args()
 
     rows = read_rows(CSV_PATH)
@@ -251,6 +254,17 @@ def main() -> int:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     print(f"Output dir: {args.out_dir}", flush=True)
+    print(
+        f"row_sleep={args.row_sleep_seconds}s continue_on_error={args.continue_on_error}",
+        flush=True,
+    )
+
+    failures: list[str] = []
+    pending_work = [
+        row
+        for row in targets
+        if not (args.skip_done and is_done(row))
+    ]
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -264,35 +278,71 @@ def main() -> int:
         )
         page = context.new_page()
 
-        for row in targets:
+        for idx, row in enumerate(targets):
             row_id = row[0]
             if args.skip_done and is_done(row):
                 print(f"[ID {row_id}] already done, skip", flush=True)
                 continue
+
+            failed = False
             try:
                 png_path, pgw_path = process_row(page, row, args.out_dir)
+                if not png_path.is_file() or png_path.stat().st_size < 100:
+                    raise RuntimeError("PNG missing/too small")
+                if not pgw_path.is_file() or pgw_path.stat().st_size < 10:
+                    raise RuntimeError("PGW missing/too small")
+                mark_done(rows, row_id)
+                write_rows(CSV_PATH, rows)
+                # Refresh in-memory done flag for this target object.
+                while len(row) < 8:
+                    row.append("")
+                row[7] = "done"
+                print(f"[ID {row_id}] marked done in values.csv", flush=True)
             except PlaywrightTimeoutError as exc:
+                failed = True
+                failures.append(row_id)
                 print(f"[ID {row_id}] TIMEOUT: {exc}", file=sys.stderr, flush=True)
-                return 2
+                if not args.continue_on_error:
+                    context.close()
+                    browser.close()
+                    return 2
             except Exception as exc:
+                failed = True
+                failures.append(row_id)
                 print(f"[ID {row_id}] ERROR: {exc}", file=sys.stderr, flush=True)
-                return 3
+                if not args.continue_on_error:
+                    context.close()
+                    browser.close()
+                    return 3
 
-            if not png_path.is_file() or png_path.stat().st_size < 100:
-                print(f"[ID {row_id}] PNG missing/too small", file=sys.stderr)
-                return 4
-            if not pgw_path.is_file() or pgw_path.stat().st_size < 10:
-                print(f"[ID {row_id}] PGW missing/too small", file=sys.stderr)
-                return 5
+            if failed and args.continue_on_error:
+                # Reset browser state for the next row; do not retry this ID.
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                try:
+                    page.goto(GSI_URL, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
+                except Exception as reset_exc:
+                    print(f"[ID {row_id}] page reset failed: {reset_exc}", flush=True)
 
-            mark_done(rows, row_id)
-            write_rows(CSV_PATH, rows)
-            print(f"[ID {row_id}] marked done in values.csv", flush=True)
+            # Sleep between attempted rows (success or fail), except after the last one.
+            is_last_pending = row is pending_work[-1] if pending_work else True
+            if args.row_sleep_seconds > 0 and not is_last_pending:
+                print(
+                    f"[ID {row_id}] sleeping {args.row_sleep_seconds:.0f}s before next row"
+                    + (" (after failure)" if failed else ""),
+                    flush=True,
+                )
+                time.sleep(args.row_sleep_seconds)
 
         context.close()
         browser.close()
 
-    print("All requested rows finished.", flush=True)
+    if failures:
+        print(f"Finished with failures (no retry): {', '.join(failures)}", flush=True)
+    else:
+        print("All requested rows finished.", flush=True)
     return 0
 
 
