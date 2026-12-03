@@ -316,15 +316,21 @@ def main() -> int:
                     return 3
 
             if failed and args.continue_on_error:
-                # Reset browser state for the next row; do not retry this ID.
+                # Recreate page/context so one failure does not cascade; do not retry this ID.
+                print(f"[ID {row_id}] recreating browser page (no retry)", flush=True)
                 try:
-                    page.keyboard.press("Escape")
+                    context.close()
                 except Exception:
                     pass
                 try:
-                    page.goto(GSI_URL, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
+                    context = browser.new_context(
+                        accept_downloads=True,
+                        locale="ja-JP",
+                        viewport={"width": 1400, "height": 900},
+                    )
+                    page = context.new_page()
                 except Exception as reset_exc:
-                    print(f"[ID {row_id}] page reset failed: {reset_exc}", flush=True)
+                    print(f"[ID {row_id}] browser recreate failed: {reset_exc}", flush=True)
 
             # Sleep between attempted rows (success or fail), except after the last one.
             is_last_pending = row is pending_work[-1] if pending_work else True
