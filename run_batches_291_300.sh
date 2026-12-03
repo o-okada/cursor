@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Continue GSI downloads for IDs 291-300 (skipping stuck 289-290).
+set -euo pipefail
+cd /agent/repos/cursor
+
+LOG=/opt/cursor/artifacts/download_291_300.log
+: > "$LOG"
+
+commit_ready_rows() {
+  local from_id="$1"
+  local to_id="$2"
+  local out_dir="$3"
+  python3 - "$from_id" "$to_id" "$out_dir" <<'PY'
+import csv, subprocess, sys
+from pathlib import Path
+
+from_id, to_id = int(sys.argv[1]), int(sys.argv[2])
+out = Path(sys.argv[3])
+with open("values.csv", newline="", encoding="cp932") as f:
+    rows = list(csv.reader(f))
+for r in rows[1:]:
+    if not (r and r[0].isdigit() and from_id <= int(r[0]) <= to_id):
+        continue
+    rid, png, pgw = r[0], r[1], r[2]
+    if not ((out / png).exists() and (out / pgw).exists() and len(r) > 7 and r[7] == "done"):
+        print(f"not ready {rid}", flush=True)
+        continue
+    tracked = subprocess.check_output(["git", "ls-files", str(out / png)], text=True).strip()
+    if tracked:
+        print(f"already tracked {rid}", flush=True)
+        continue
+    files = [str(out / png), str(out / pgw), "values.csv"]
+    st = subprocess.check_output(["git", "status", "--porcelain", ".gitattributes"], text=True)
+    if st.strip():
+        files.append(".gitattributes")
+    subprocess.check_call(["git", "add", *files])
+    subprocess.check_call(
+        [
+            "git",
+            "commit",
+            "-m",
+            f"Add GSI map image and world file for row {rid}.\n\nMark values.csv ID {rid} as done.",
+        ]
+    )
+    print(f"committed {rid}", flush=True)
+PY
+}
+
+push_branch() {
+  local i
+  for i in 1 2 3 4; do
+    if git push -u origin cursor/gsi-map-images-529b; then
+      echo "PUSH_OK" | tee -a "$LOG"
+      return 0
+    fi
+    echo "push fail try $i" | tee -a "$LOG"
+    sleep $((4 * i))
+  done
+  return 1
+}
+
+echo "===== BATCH 291-300 -> 00291_00300 =====" | tee -a "$LOG"
+mkdir -p /agent/repos/cursor/00291_00300
+if ! python3 -u download.py --from-id 291 --to-id 300 --out-dir /agent/repos/cursor/00291_00300 2>&1 | tee -a "$LOG"; then
+  echo "DOWNLOAD_FAILED 291-300" | tee -a "$LOG"
+  exit 2
+fi
+commit_ready_rows 291 300 /agent/repos/cursor/00291_00300 | tee -a "$LOG"
+push_branch
+echo "ALL_BATCHES_DONE" | tee -a "$LOG"
