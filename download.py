@@ -26,10 +26,11 @@ PAGE_LOAD_WAIT_MS = 30000
 IMAGE_READY_TIMEOUT_MS = 100 * 60 * 1000
 DOWNLOAD_TIMEOUT_MS = 50 * 60 * 1000
 GOTO_TIMEOUT_MS = 600000
-FILENAME_DIALOG_TIMEOUT_MS = 300000
+FILENAME_DIALOG_TIMEOUT_MS = 600000
 TYPE_DELAY_MS = 175
 SIZE_POLL_SLEEP_S = 1.5
 SIZE_READY_TIMEOUT_S = 150.0
+PRE_SAVE_CLICK_WAIT_MS = 5000
 
 
 def read_rows(path: Path) -> list[list[str]]:
@@ -91,24 +92,44 @@ def wait_for_ok_size(
 
 def save_named_download(page, trigger_locator, filename: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with page.expect_download(timeout=DOWNLOAD_TIMEOUT_MS) as download_info:
-        trigger_locator.click()
-        page.wait_for_selector(
-            ".gsi-topmostwindow-container input.filename",
-            timeout=FILENAME_DIALOG_TIMEOUT_MS,
-        )
-        name_input = page.locator(".gsi-topmostwindow-container input.filename")
-        name_input.fill(filename)
-        name_input.evaluate(
-            "el => { el.dispatchEvent(new Event('input', {bubbles:true}));"
-            " el.dispatchEvent(new Event('change', {bubbles:true}));"
-            " el.dispatchEvent(new Event('blur', {bubbles:true})); }"
-        )
-        page.wait_for_timeout(1500)
-        page.locator(".gsi-topmostwindow-container a.normalbutton", has_text="保存").click()
-    download = download_info.value
-    download.save_as(dest)
-    return dest
+    last_exc: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            page.wait_for_timeout(PRE_SAVE_CLICK_WAIT_MS)
+            with page.expect_download(timeout=DOWNLOAD_TIMEOUT_MS) as download_info:
+                trigger_locator.click()
+                page.wait_for_selector(
+                    ".gsi-topmostwindow-container input.filename",
+                    timeout=FILENAME_DIALOG_TIMEOUT_MS,
+                )
+                name_input = page.locator(".gsi-topmostwindow-container input.filename")
+                name_input.fill(filename)
+                name_input.evaluate(
+                    "el => { el.dispatchEvent(new Event('input', {bubbles:true}));"
+                    " el.dispatchEvent(new Event('change', {bubbles:true}));"
+                    " el.dispatchEvent(new Event('blur', {bubbles:true})); }"
+                )
+                page.wait_for_timeout(1500)
+                page.locator(
+                    ".gsi-topmostwindow-container a.normalbutton", has_text="保存"
+                ).click()
+            download = download_info.value
+            download.save_as(dest)
+            return dest
+        except Exception as exc:
+            last_exc = exc
+            print(
+                f"save_named_download attempt {attempt} failed for {filename}: {exc}",
+                flush=True,
+            )
+            # Dismiss leftover dialogs if any, then retry.
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            page.wait_for_timeout(3000)
+    assert last_exc is not None
+    raise last_exc
 
 
 def process_row(page, row: list[str], out_dir: Path) -> tuple[Path, Path]:
