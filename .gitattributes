@@ -37,3 +37,4 @@ output/*.png filter=lfs diff=lfs merge=lfs -text
 00371_00380/*.png filter=lfs diff=lfs merge=lfs -text
 00381_00390/*.png filter=lfs diff=lfs merge=lfs -text
 00391_00400/*.png filter=lfs diff=lfs merge=lfs -text
+00499_00500/*.png filter=lfs diff=lfs merge=lfs -text

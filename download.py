@@ -50,6 +50,11 @@ def is_done(row: list[str]) -> bool:
 
 
 def mark_done(rows: list[list[str]], row_id: str) -> None:
+    if rows and rows[0] is not None:
+        while len(rows[0]) < 8:
+            rows[0].append("done" if len(rows[0]) == 7 else "")
+        if len(rows[0]) >= 8 and rows[0][7].strip() == "":
+            rows[0][7] = "done"
     for row in rows[1:]:
         if row and row[0] == row_id:
             while len(row) < 8:
