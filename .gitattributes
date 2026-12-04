@@ -48,3 +48,13 @@ output/*.png filter=lfs diff=lfs merge=lfs -text
 00571_00580/*.png filter=lfs diff=lfs merge=lfs -text
 00581_00590/*.png filter=lfs diff=lfs merge=lfs -text
 00591_00600/*.png filter=lfs diff=lfs merge=lfs -text
+00601_00610/*.png filter=lfs diff=lfs merge=lfs -text
+00611_00620/*.png filter=lfs diff=lfs merge=lfs -text
+00621_00630/*.png filter=lfs diff=lfs merge=lfs -text
+00631_00640/*.png filter=lfs diff=lfs merge=lfs -text
+00641_00650/*.png filter=lfs diff=lfs merge=lfs -text
+00651_00660/*.png filter=lfs diff=lfs merge=lfs -text
+00661_00670/*.png filter=lfs diff=lfs merge=lfs -text
+00671_00680/*.png filter=lfs diff=lfs merge=lfs -text
+00681_00690/*.png filter=lfs diff=lfs merge=lfs -text
+00691_00700/*.png filter=lfs diff=lfs merge=lfs -text
