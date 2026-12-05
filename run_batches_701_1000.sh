@@ -4,7 +4,7 @@
 set -euo pipefail
 cd /agent/repos/cursor
 
-LOG=/opt/cursor/artifacts/download_701_1000.log
+LOG=/agent/repos/cursor/logs/download_701_1000.log
 : > "$LOG"
 
 commit_ready_rows() {
